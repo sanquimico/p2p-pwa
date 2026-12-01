@@ -19,16 +19,18 @@ const AMOY_GAS_OVERRIDES = {
     maxFeePerGas: ethers.utils.parseUnits("35", "gwei")
 };
 
-// Interfaz mínima (ABI legible) de las funciones que consume la PWA
+// ABI legible alineado con el contrato desplegado en 0xA3266d32A130cd803abC22dDbbE16f10F8a852D8
 const ESCROW_ABI = [
-    "function offerCount() view returns (uint256)",
-    "function offers(uint256) view returns (uint256 id, address seller, address buyer, uint256 amountUSDT, uint256 rateBs, uint8 status, uint256 createdAt)",
-    "function createOffer(uint256 _amountUSDT, uint256 _rateBs) payable returns (uint256)",
-    "function takeOffer(uint256 _offerId) payable",
-    "function markPaid(uint256 _offerId)",
-    "function releaseFunds(uint256 _offerId)",
-    "function openDispute(uint256 _offerId)",
-    "function resolveDispute(uint256 _offerId, bool _releaseToBuyer)"
+    "function admin() view returns (address)",
+    "function contadorOfertas() view returns (uint256)",
+    "function feePercent() view returns (uint256)",
+    "function listaNegra(address) view returns (bool)",
+    "function ofertas(uint256) view returns (uint256 id, address vendedor, address comprador, uint256 montoDeposito, uint256 montoCrypto, uint256 tasa, bool activa, bool completada, bool enDisputa)",
+    "function crearOferta(uint256 _montoCrypto, uint256 _tasa) payable",
+    "function tomarOferta(uint256 _id) payable",
+    "function liberarFondos(uint256 _id)",
+    "function abrirDisputa(uint256 _id)",
+    "function resolverDisputa(uint256 _id, bool _favorComprador)"
 ];
 
 // ============================================================================
@@ -65,7 +67,6 @@ const btnBack = document.getElementById("btn-back");
 // UTILIDADES DE NOTIFICACIÓN, PERSISTENCIA Y FORMATO
 // ============================================================================
 
-// Muestra notificaciones flotantes no bloqueantes en pantalla
 function showToast(message, type = "info") {
     let container = document.getElementById("toast-container");
     if (!container) {
@@ -89,7 +90,6 @@ function showToast(message, type = "info") {
     setTimeout(() => toast.remove(), 4200);
 }
 
-// Carga el historial guardado en localStorage para que sobreviva a recargas
 function loadHistoryFromStorage() {
     try {
         const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
@@ -102,7 +102,6 @@ function loadHistoryFromStorage() {
     }
 }
 
-// Persiste el arreglo orderHistory en localStorage
 function saveHistoryToStorage() {
     try {
         localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(orderHistory));
@@ -111,9 +110,8 @@ function saveHistoryToStorage() {
     }
 }
 
-// Acorta direcciones EVM para mostrarlas de forma compacta en la interfaz
 function formatShortAddress(addr) {
-    if (!addr) return "";
+    if (!addr || addr === ethers.constants.AddressZero) return "Sin asignar";
     return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
 }
 
@@ -121,7 +119,6 @@ function formatShortAddress(addr) {
 // TEMPORIZADOR Y CONTROL DE BOTONES EN LA VISTA DE ORDEN
 // ============================================================================
 
-// Detiene cualquier intervalo activo del temporizador
 function stopOrderTimer() {
     if (orderTimerInterval) {
         clearInterval(orderTimerInterval);
@@ -129,7 +126,6 @@ function stopOrderTimer() {
     }
 }
 
-// Escribe un texto directo en el contador (por ejemplo "02:00" o "--:--")
 function setTimerDisplayText(text) {
     const timerDisplay = document.getElementById("timer-display");
     if (timerDisplay) {
@@ -137,7 +133,6 @@ function setTimerDisplayText(text) {
     }
 }
 
-// Inicia la cuenta regresiva para una orden activa
 function startOrderTimer(seconds = 120) {
     stopOrderTimer();
     remainingSeconds = seconds;
@@ -164,7 +159,6 @@ function startOrderTimer(seconds = 120) {
     }, 1000);
 }
 
-// Bloquea o habilita los botones de acción de la orden según su estado
 function setOrderButtonsLocked(locked, isCompleted = false) {
     const btnMarkPaid = document.getElementById("btn-mark-paid");
     const btnRelease = document.getElementById("btn-release-funds");
@@ -182,7 +176,6 @@ function setOrderButtonsLocked(locked, isCompleted = false) {
     });
 }
 
-// Muestra u oculta botones clave según si la cuenta conectada es vendedor o comprador
 function aplicarVisibilidadPorRol(datosOferta) {
     const btnMarkPaid = document.getElementById("btn-mark-paid");
     const btnRelease = document.getElementById("btn-release-funds");
@@ -198,7 +191,6 @@ function aplicarVisibilidadPorRol(datosOferta) {
     const seller = (datosOferta?.seller || "").toLowerCase();
     const buyer = (datosOferta?.buyer || "").toLowerCase();
 
-    // El vendedor no debe marcar "Ya pagué" sobre su propia venta; el comprador no libera fondos
     if (acct && seller && acct === seller && acct !== buyer) {
         btnMarkPaid.classList.add("hidden");
     } else if (acct && buyer && acct === buyer && acct !== seller) {
@@ -210,7 +202,6 @@ function aplicarVisibilidadPorRol(datosOferta) {
 // HISTORIAL EN MEMORIA + LOCALSTORAGE
 // ============================================================================
 
-// Inserta o actualiza una orden en el historial y guarda en localStorage
 function upsertHistoryEntry(entry) {
     const idx = orderHistory.findIndex((item) => String(item.offerId) === String(entry.offerId));
     if (idx >= 0) {
@@ -222,7 +213,6 @@ function upsertHistoryEntry(entry) {
     renderHistory();
 }
 
-// Renderiza el historial dentro de #history-container
 function renderHistory() {
     if (!historyContainer) return;
     if (!orderHistory.length) {
@@ -247,20 +237,23 @@ function renderHistory() {
 // CONEXIÓN CON METAMASK Y LECTURA DEL CONTRATO EN AMOY
 // ============================================================================
 
-// Traduce el código numérico de estado del contrato a etiquetas de interfaz
-function mapContractStatus(statusCode) {
-    const code = Number(statusCode);
-    switch (code) {
-        case 0: return { label: "Activa", enDisputa: false, completada: false };
-        case 1: return { label: "En Proceso", enDisputa: false, completada: false };
-        case 2: return { label: "Completada", enDisputa: false, completada: true };
-        case 3: return { label: "En Disputa", enDisputa: true, completada: false };
-        case 4: return { label: "Cancelada", enDisputa: false, completada: true };
-        default: return { label: "Activa", enDisputa: false, completada: false };
+function resolveOfferState(raw) {
+    const activa = Boolean(raw.activa);
+    const completada = Boolean(raw.completada);
+    const enDisputa = Boolean(raw.enDisputa);
+
+    if (enDisputa) {
+        return { label: "En Disputa", enDisputa: true, completada: false, activa };
     }
+    if (completada) {
+        return { label: "Completada", enDisputa: false, completada: true, activa: false };
+    }
+    if (!activa) {
+        return { label: "Inactiva", enDisputa: false, completada: false, activa: false };
+    }
+    return { label: "Activa", enDisputa: false, completada: false, activa: true };
 }
 
-// Actualiza textos de cuenta en la cabecera y reevalúa visibilidad por rol si hay orden abierta
 function syncWalletUI(account) {
     currentAccount = account || null;
     if (btnConnect) {
@@ -274,7 +267,6 @@ function syncWalletUI(account) {
     }
 }
 
-// Verifica que MetaMask esté en Polygon Amoy (80002) e inicializa ethers provider/signer/contract
 async function ensureAmoyNetwork() {
     if (!window.ethereum) {
         throw new Error("MetaMask no detectado");
@@ -310,7 +302,6 @@ async function ensureAmoyNetwork() {
     contract = new ethers.Contract(ESCROW_CONTRACT_ADDRESS, ESCROW_ABI, signer);
 }
 
-// Conecta o consulta la cuenta activa en MetaMask (silent=true evita popups al cargar)
 async function conectarWallet(silent = false) {
     if (!window.ethereum) {
         if (!silent) showToast("Instala o habilita MetaMask para operar en Polygon Amoy.", "warning");
@@ -334,7 +325,6 @@ async function conectarWallet(silent = false) {
     }
 }
 
-// Lee las ofertas almacenadas en el contrato P2PEscrow en Polygon Amoy
 async function cargarOfertasBlockchain() {
     if (isRefreshingOffers) return;
     isRefreshingOffers = true;
@@ -346,26 +336,29 @@ async function cargarOfertasBlockchain() {
 
         const readProvider = provider || new ethers.providers.Web3Provider(window.ethereum);
         const readContract = new ethers.Contract(ESCROW_CONTRACT_ADDRESS, ESCROW_ABI, readProvider);
-        const countBN = await readContract.offerCount();
+        const countBN = await readContract.contadorOfertas();
         const total = countBN.toNumber();
         const loaded = [];
 
         for (let i = 1; i <= total; i++) {
-            const raw = await readContract.offers(i);
-            const statusInfo = mapContractStatus(raw.status);
-            const montoCrypto = Number(ethers.utils.formatUnits(raw.amountUSDT, 0));
-            const tasa = Number(ethers.utils.formatUnits(raw.rateBs, 0));
+            const raw = await readContract.ofertas(i);
+            const stateInfo = resolveOfferState(raw);
+            const montoCrypto = Number(raw.montoCrypto.toString());
+            const tasa = Number(raw.tasa.toString());
+            const montoDepositoPol = ethers.utils.formatEther(raw.montoDeposito);
+
             loaded.push({
                 offerId: raw.id.toString(),
-                seller: raw.seller,
-                buyer: raw.buyer,
+                seller: raw.vendedor,
+                buyer: raw.comprador,
+                montoDepositoPol,
                 montoCrypto,
                 tasa,
                 montoFiat: (montoCrypto * tasa).toFixed(2),
-                statusCode: Number(raw.status),
-                estadoLabel: statusInfo.label,
-                enDisputa: statusInfo.enDisputa,
-                completada: statusInfo.completada
+                activa: stateInfo.activa,
+                estadoLabel: stateInfo.label,
+                enDisputa: stateInfo.enDisputa,
+                completada: stateInfo.completada
             });
         }
 
@@ -378,10 +371,9 @@ async function cargarOfertasBlockchain() {
     }
 }
 
-// Dibuja las ofertas activas en #offers-container
 function renderOffers() {
     if (!offersContainer) return;
-    const visibleOffers = activeOffers.filter((o) => !o.completada);
+    const visibleOffers = activeOffers.filter((o) => !o.completada && (o.activa || o.enDisputa));
 
     if (!visibleOffers.length) {
         offersContainer.innerHTML = `<p style="color:#8b949e;text-align:center;padding:16px;">No hay ofertas activas en el contrato en este momento. Publica una usando el botón superior.</p>`;
@@ -404,9 +396,8 @@ function renderOffers() {
     `).join("");
 }
 
-// Helper global invocado desde los botones de cada oferta renderizada
 window.abrirOrdenDesdeLista = function (index) {
-    const visibleOffers = activeOffers.filter((o) => !o.completada);
+    const visibleOffers = activeOffers.filter((o) => !o.completada && (o.activa || o.enDisputa));
     const offer = visibleOffers[index];
     if (!offer) return;
     abrirOrdenActiva(offer);
@@ -416,7 +407,6 @@ window.abrirOrdenDesdeLista = function (index) {
 // NAVEGACIÓN ENTRE MERCADO Y ORDEN ACTIVA
 // ============================================================================
 
-// Abre la vista detallada de una orden y ajusta estado, temporizador y rol
 function abrirOrdenActiva(datosOferta) {
     currentOrderContext = { ...datosOferta };
 
@@ -434,15 +424,15 @@ function abrirOrdenActiva(datosOferta) {
     const estaEnDisputa = Boolean(datosOferta?.enDisputa);
     const estaCompletada = Boolean(datosOferta?.completada);
 
-    if (btnMarkPaid) btnMarkPaid.textContent = "Ya pagué (Notificar al Vendedor)";
-    if (btnRelease) btnRelease.textContent = "Liberar USDT (Confirmar Pago)";
+    if (btnMarkPaid) btnMarkPaid.textContent = "Tomar Oferta / Notificar Pago";
+    if (btnRelease) btnRelease.textContent = "Liberar Fondos";
 
     aplicarVisibilidadPorRol(datosOferta);
 
     if (estaCompletada) {
         stopOrderTimer();
         setTimerDisplayText("--:--");
-        if (statusText) statusText.textContent = "¡Orden completada! Fondos liberados y comisión 1% transferida.";
+        if (statusText) statusText.textContent = "¡Orden completada! Fondos liberados.";
         if (statusBanner) { statusBanner.style.backgroundColor = "#10b981"; statusBanner.style.color = "#fff"; }
         setOrderButtonsLocked(true, true);
     } else if (estaEnDisputa) {
@@ -452,7 +442,7 @@ function abrirOrdenActiva(datosOferta) {
         if (statusBanner) { statusBanner.style.backgroundColor = "#dc3545"; statusBanner.style.color = "#fff"; }
         setOrderButtonsLocked(true, false);
     } else {
-        if (statusText) statusText.textContent = "Esperando depósito / pago (Comisión 1% incluida)...";
+        if (statusText) statusText.textContent = "Orden activa en Amoy — verifica o libera fondos según tu rol.";
         if (statusBanner) { statusBanner.style.backgroundColor = "#2563eb"; statusBanner.style.color = "#fff"; }
         setOrderButtonsLocked(false, false);
         startOrderTimer(120);
@@ -473,7 +463,6 @@ function abrirOrdenActiva(datosOferta) {
     }
 }
 
-// Regresa desde la vista de orden hacia la lista principal de ofertas
 function volverAlMercado() {
     stopOrderTimer();
     currentOrderContext = null;
@@ -486,10 +475,9 @@ function volverAlMercado() {
 }
 
 // ============================================================================
-// ACCIONES SOBRE EL SMART CONTRACT (CREAR, PAGAR, LIBERAR, DISPUTAR)
+// ACCIONES SOBRE EL SMART CONTRACT (CREAR, TOMAR, LIBERAR, DISPUTAR)
 // ============================================================================
 
-// Publica una nueva oferta llamando a createOffer en el contrato
 async function publicarOferta(event) {
     if (event) event.preventDefault();
 
@@ -505,8 +493,8 @@ async function publicarOferta(event) {
 
     try {
         await ensureAmoyNetwork();
-        showToast("Confirma la garantía en tu wallet...", "info");
-        const tx = await contract.createOffer(amountUSDT, rateBs, {
+        showToast("Confirma la creación de la oferta en tu wallet...", "info");
+        const tx = await contract.crearOferta(amountUSDT, rateBs, {
             ...AMOY_GAS_OVERRIDES,
             value: ethers.utils.parseEther("0.001")
         });
@@ -517,33 +505,35 @@ async function publicarOferta(event) {
         await cargarOfertasBlockchain();
     } catch (err) {
         console.error("Error al publicar oferta:", err);
-        showToast("Error en blockchain: verifica saldo POL de prueba, red Amoy o cola pendiente.", "error");
+        showToast("Error en blockchain: verifica saldo POL de prueba o parámetros de crearOferta.", "error");
     }
 }
 
-// Marca la orden como pagada por el comprador
 async function marcarComoPagado() {
     if (!currentOrderContext?.offerId) return;
     try {
         await ensureAmoyNetwork();
-        const tx = await contract.markPaid(currentOrderContext.offerId, AMOY_GAS_OVERRIDES);
-        showToast("Notificando pago en blockchain...", "info");
+        const tx = await contract.tomarOferta(currentOrderContext.offerId, {
+            ...AMOY_GAS_OVERRIDES,
+            value: ethers.utils.parseEther("0.001")
+        });
+        showToast("Enviando acción a tomarOferta en Amoy...", "info");
         await tx.wait();
         const statusText = document.getElementById("order-status-text");
-        if (statusText) statusText.textContent = "Pago marcado como enviado. Esperando liberación del vendedor...";
-        showToast("Pago notificado correctamente.", "success");
+        if (statusText) statusText.textContent = "Oferta tomada en blockchain. Coordina el pago y liberación.";
+        showToast("Acción confirmada en Amoy.", "success");
+        await cargarOfertasBlockchain();
     } catch (err) {
-        console.error("Error en markPaid:", err);
-        showToast("No se pudo marcar como pagado en esta red.", "error");
+        console.error("Error en tomarOferta:", err);
+        showToast("No se pudo ejecutar tomarOferta en esta orden o red.", "error");
     }
 }
 
-// Libera los fondos de la orden y registra el cierre en el historial persistente
 async function liberarFondos() {
     if (!currentOrderContext?.offerId) return;
     try {
         await ensureAmoyNetwork();
-        const tx = await contract.releaseFunds(currentOrderContext.offerId, AMOY_GAS_OVERRIDES);
+        const tx = await contract.liberarFondos(currentOrderContext.offerId, AMOY_GAS_OVERRIDES);
         showToast("Liberando fondos en Amoy...", "info");
         await tx.wait();
 
@@ -553,7 +543,7 @@ async function liberarFondos() {
 
         const statusText = document.getElementById("order-status-text");
         const statusBanner = document.querySelector(".order-status-banner");
-        if (statusText) statusText.textContent = "¡Orden completada! Fondos liberados y comisión 1% transferida.";
+        if (statusText) statusText.textContent = "¡Orden completada! Fondos liberados.";
         if (statusBanner) { statusBanner.style.backgroundColor = "#10b981"; statusBanner.style.color = "#fff"; }
         setOrderButtonsLocked(true, true);
 
@@ -563,18 +553,18 @@ async function liberarFondos() {
             fecha: new Date().toLocaleString()
         });
         showToast("Fondos liberados con éxito.", "success");
+        await cargarOfertasBlockchain();
     } catch (err) {
-        console.error("Error en releaseFunds:", err);
+        console.error("Error en liberarFondos:", err);
         showToast("Error al liberar fondos en blockchain.", "error");
     }
 }
 
-// Abre disputa arbitral en el contrato y congela el temporizador
 async function abrirDisputaOrden() {
     if (!currentOrderContext?.offerId) return;
     try {
         await ensureAmoyNetwork();
-        const tx = await contract.openDispute(currentOrderContext.offerId, AMOY_GAS_OVERRIDES);
+        const tx = await contract.abrirDisputa(currentOrderContext.offerId, AMOY_GAS_OVERRIDES);
         showToast("Abriendo disputa en el contrato...", "warning");
         await tx.wait();
 
@@ -594,8 +584,9 @@ async function abrirDisputaOrden() {
             fecha: new Date().toLocaleString()
         });
         showToast("Disputa abierta y orden congelada.", "warning");
+        await cargarOfertasBlockchain();
     } catch (err) {
-        console.error("Error en openDispute:", err);
+        console.error("Error en abrirDisputa:", err);
         showToast("Error al abrir disputa en blockchain.", "error");
     }
 }
@@ -620,7 +611,6 @@ if (btnBack) {
     btnBack.addEventListener("click", volverAlMercado);
 }
 
-// Pestañas de filtro Comprar USDT / Vender USDT en la vista principal
 const tabBuy = document.getElementById("tab-buy");
 const tabSell = document.getElementById("tab-sell");
 
@@ -645,7 +635,6 @@ if (markPaidBtn) markPaidBtn.addEventListener("click", marcarComoPagado);
 if (releaseFundsBtn) releaseFundsBtn.addEventListener("click", liberarFondos);
 if (disputeBtn) disputeBtn.addEventListener("click", abrirDisputaOrden);
 
-// Chat local dentro de la vista de orden
 const btnSendChat = document.getElementById("btn-send-chat");
 const chatInput = document.getElementById("chat-input");
 if (btnSendChat && chatInput) {
@@ -662,7 +651,6 @@ if (btnSendChat && chatInput) {
     });
 }
 
-// Sincroniza la UI si el usuario cambia de cuenta en MetaMask
 if (window.ethereum) {
     window.ethereum.on("accountsChanged", (accounts) => {
         const nextAccount = accounts && accounts.length > 0 ? accounts[0] : null;
@@ -673,13 +661,11 @@ if (window.ethereum) {
     });
 }
 
-// Refresca ofertas automáticamente al volver a enfocar la pestaña del navegador
 document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
         cargarOfertasBlockchain();
     }
 });
 
-// Inicialización al cargar la página
 renderHistory();
 conectarWallet(true).then(() => cargarOfertasBlockchain());
