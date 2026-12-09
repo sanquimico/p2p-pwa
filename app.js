@@ -129,34 +129,35 @@ async function buildAmoyTxOptions(valueWei = null) {
             provider.getTransactionCount(signerAddress, "pending")
         ]);
 
-        // Si el nodo tiene una tx previa rezagada en mempool, elevamos el piso de gas para reemplazarla sin underpriced
         const hasPendingInNode = pendingNonce > latestNonce;
-        const minPriority = ethers.utils.parseUnits(hasPendingInNode ? "50" : "35", "gwei");
-        const maxPriorityFeePerGas = feeData.maxPriorityFeePerGas && feeData.maxPriorityFeePerGas.gt(minPriority)
-            ? feeData.maxPriorityFeePerGas.mul(hasPendingInNode ? 130 : 110).div(100)
-            : minPriority;
 
         if (hasPendingInNode) {
             options.nonce = latestNonce;
-        }
+            const minPriority = ethers.utils.parseUnits("60", "gwei");
+            const minMaxFee = ethers.utils.parseUnits("100", "gwei");
+            const basePriority = feeData.maxPriorityFeePerGas
+                ? feeData.maxPriorityFeePerGas.mul(150).div(100)
+                : minPriority;
+            const baseMaxFee = feeData.maxFeePerGas
+                ? feeData.maxFeePerGas.mul(200).div(100)
+                : minMaxFee;
 
-        if (feeData.maxFeePerGas) {
-            const multiplier = hasPendingInNode ? 160 : 135;
-            const bufferedMaxFee = feeData.maxFeePerGas.mul(multiplier).div(100);
-            options.maxPriorityFeePerGas = maxPriorityFeePerGas;
-            options.maxFeePerGas = bufferedMaxFee.gt(maxPriorityFeePerGas)
-                ? bufferedMaxFee
-                : maxPriorityFeePerGas.add(ethers.utils.parseUnits("20", "gwei"));
-        } else {
-            options.maxPriorityFeePerGas = maxPriorityFeePerGas;
-            options.maxFeePerGas = maxPriorityFeePerGas.add(ethers.utils.parseUnits("20", "gwei"));
+            options.maxPriorityFeePerGas = basePriority.gt(minPriority) ? basePriority : minPriority;
+            options.maxFeePerGas = baseMaxFee.gt(minMaxFee) ? baseMaxFee : minMaxFee;
+        } else if (feeData.maxPriorityFeePerGas && feeData.maxFeePerGas) {
+            const minPriority = ethers.utils.parseUnits("35", "gwei");
+            options.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas.gt(minPriority)
+                ? feeData.maxPriorityFeePerGas
+                : minPriority;
+            options.maxFeePerGas = feeData.maxFeePerGas.mul(130).div(100);
         }
     } catch (err) {
-        console.warn("No se pudo consultar getFeeData/nonce, delegando estimación a MetaMask:", err);
+        console.warn("No se pudo consultar getFeeData/nonce, delegando a MetaMask:", err);
     }
 
     return options;
 }
+
 
 async function waitForTxWithTimeout(tx, timeoutMs = TX_CONFIRMATION_TIMEOUT_MS) {
     let timeoutId = null;

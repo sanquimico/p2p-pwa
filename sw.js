@@ -1,4 +1,4 @@
-const CACHE_NAME = 'p2p-escrow-v11';
+const CACHE_NAME = 'p2p-escrow-v12';
 const assetsToCache = [
   './',
   './index.html',
