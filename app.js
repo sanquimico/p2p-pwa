@@ -112,7 +112,7 @@ function formatShortAddress(addr) {
 }
 
 // ============================================================================
-// CÁLCULO DINÁMICO DE GAS, NONCE Y ESPERA NO BLOQUEANTE EN POLYGON AMOY
+// CÁLCULO DINÁMICO DE GAS Y ESPERA NO BLOQUEANTE EN POLYGON AMOY
 // ============================================================================
 
 async function buildAmoyTxOptions(valueWei = null) {
@@ -122,42 +122,20 @@ async function buildAmoyTxOptions(valueWei = null) {
     }
 
     try {
-        const signerAddress = currentAccount || (await signer.getAddress());
-        const [feeData, latestNonce, pendingNonce] = await Promise.all([
-            provider.getFeeData(),
-            provider.getTransactionCount(signerAddress, "latest"),
-            provider.getTransactionCount(signerAddress, "pending")
-        ]);
-
-        const hasPendingInNode = pendingNonce > latestNonce;
-
-        if (hasPendingInNode) {
-            options.nonce = latestNonce;
-            const minPriority = ethers.utils.parseUnits("60", "gwei");
-            const minMaxFee = ethers.utils.parseUnits("100", "gwei");
-            const basePriority = feeData.maxPriorityFeePerGas
-                ? feeData.maxPriorityFeePerGas.mul(150).div(100)
-                : minPriority;
-            const baseMaxFee = feeData.maxFeePerGas
-                ? feeData.maxFeePerGas.mul(200).div(100)
-                : minMaxFee;
-
-            options.maxPriorityFeePerGas = basePriority.gt(minPriority) ? basePriority : minPriority;
-            options.maxFeePerGas = baseMaxFee.gt(minMaxFee) ? baseMaxFee : minMaxFee;
-        } else if (feeData.maxPriorityFeePerGas && feeData.maxFeePerGas) {
-            const minPriority = ethers.utils.parseUnits("35", "gwei");
+        const feeData = await provider.getFeeData();
+        const minPriority = ethers.utils.parseUnits("35", "gwei");
+        if (feeData.maxPriorityFeePerGas && feeData.maxFeePerGas) {
             options.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas.gt(minPriority)
                 ? feeData.maxPriorityFeePerGas
                 : minPriority;
             options.maxFeePerGas = feeData.maxFeePerGas.mul(130).div(100);
         }
     } catch (err) {
-        console.warn("No se pudo consultar getFeeData/nonce, delegando a MetaMask:", err);
+        console.warn("No se pudo consultar getFeeData, delegando a MetaMask:", err);
     }
 
     return options;
 }
-
 
 async function waitForTxWithTimeout(tx, timeoutMs = TX_CONFIRMATION_TIMEOUT_MS) {
     let timeoutId = null;
