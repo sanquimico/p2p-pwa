@@ -112,7 +112,7 @@ function formatShortAddress(addr) {
 }
 
 // ============================================================================
-// CÁLCULO DINÁMICO DE GAS Y ESPERA NO BLOQUEANTE EN POLYGON AMOY
+// CÁLCULO DINÁMICO DE GAS, NONCE Y ESPERA NO BLOQUEANTE EN POLYGON AMOY
 // ============================================================================
 
 async function buildAmoyTxOptions(valueWei = null) {
@@ -122,23 +122,37 @@ async function buildAmoyTxOptions(valueWei = null) {
     }
 
     try {
-        const feeData = await provider.getFeeData();
-        // Polygon Amoy exige un mínimo de ~25-30 gwei de priority fee
-        const minPriority = ethers.utils.parseUnits("30", "gwei");
+        const signerAddress = currentAccount || (await signer.getAddress());
+        const [feeData, latestNonce, pendingNonce] = await Promise.all([
+            provider.getFeeData(),
+            provider.getTransactionCount(signerAddress, "latest"),
+            provider.getTransactionCount(signerAddress, "pending")
+        ]);
+
+        // Si el nodo tiene una tx previa rezagada en mempool, elevamos el piso de gas para reemplazarla sin underpriced
+        const hasPendingInNode = pendingNonce > latestNonce;
+        const minPriority = ethers.utils.parseUnits(hasPendingInNode ? "50" : "35", "gwei");
         const maxPriorityFeePerGas = feeData.maxPriorityFeePerGas && feeData.maxPriorityFeePerGas.gt(minPriority)
-            ? feeData.maxPriorityFeePerGas
+            ? feeData.maxPriorityFeePerGas.mul(hasPendingInNode ? 130 : 110).div(100)
             : minPriority;
 
+        if (hasPendingInNode) {
+            options.nonce = latestNonce;
+        }
+
         if (feeData.maxFeePerGas) {
-            // Añadir margen de seguridad sobre el maxFee estimado para evitar atascos en mempool
-            const bufferedMaxFee = feeData.maxFeePerGas.mul(130).div(100);
+            const multiplier = hasPendingInNode ? 160 : 135;
+            const bufferedMaxFee = feeData.maxFeePerGas.mul(multiplier).div(100);
             options.maxPriorityFeePerGas = maxPriorityFeePerGas;
             options.maxFeePerGas = bufferedMaxFee.gt(maxPriorityFeePerGas)
                 ? bufferedMaxFee
-                : maxPriorityFeePerGas.add(ethers.utils.parseUnits("15", "gwei"));
+                : maxPriorityFeePerGas.add(ethers.utils.parseUnits("20", "gwei"));
+        } else {
+            options.maxPriorityFeePerGas = maxPriorityFeePerGas;
+            options.maxFeePerGas = maxPriorityFeePerGas.add(ethers.utils.parseUnits("20", "gwei"));
         }
     } catch (err) {
-        console.warn("No se pudo consultar getFeeData(), delegando estimación a MetaMask:", err);
+        console.warn("No se pudo consultar getFeeData/nonce, delegando estimación a MetaMask:", err);
     }
 
     return options;
