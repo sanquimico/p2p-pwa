@@ -12,12 +12,8 @@ const AMOY_CHAIN_ID_HEX = "0x13882";
 // Clave en localStorage para conservar el historial de órdenes entre recargas
 const HISTORY_STORAGE_KEY = "p2p_escrow_history_amoy";
 
-// Parámetros de gas sugeridos para transacciones en Amoy (gasLimit fijo + 30 gwei prioridad / 35 gwei tope)
-const AMOY_GAS_OVERRIDES = {
-    gasLimit: 300000,
-    maxPriorityFeePerGas: ethers.utils.parseUnits("30", "gwei"),
-    maxFeePerGas: ethers.utils.parseUnits("35", "gwei")
-};
+// Tiempo máximo de espera en UI antes de liberar el bloqueo visual (45 segundos)
+const TX_CONFIRMATION_TIMEOUT_MS = 45000;
 
 // ABI legible alineado con el contrato desplegado en 0xA3266d32A130cd803abC22dDbbE16f10F8a852D8
 const ESCROW_ABI = [
@@ -87,7 +83,7 @@ function showToast(message, type = "info") {
     toast.textContent = message;
     container.appendChild(toast);
 
-    setTimeout(() => toast.remove(), 4200);
+    setTimeout(() => toast.remove(), 4800);
 }
 
 function loadHistoryFromStorage() {
@@ -113,6 +109,91 @@ function saveHistoryToStorage() {
 function formatShortAddress(addr) {
     if (!addr || addr === ethers.constants.AddressZero) return "Sin asignar";
     return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
+}
+
+// ============================================================================
+// CÁLCULO DINÁMICO DE GAS Y ESPERA NO BLOQUEANTE EN POLYGON AMOY
+// ============================================================================
+
+async function buildAmoyTxOptions(valueWei = null) {
+    const options = {};
+    if (valueWei) {
+        options.value = valueWei;
+    }
+
+    try {
+        const feeData = await provider.getFeeData();
+        // Polygon Amoy exige un mínimo de ~25-30 gwei de priority fee
+        const minPriority = ethers.utils.parseUnits("30", "gwei");
+        const maxPriorityFeePerGas = feeData.maxPriorityFeePerGas && feeData.maxPriorityFeePerGas.gt(minPriority)
+            ? feeData.maxPriorityFeePerGas
+            : minPriority;
+
+        if (feeData.maxFeePerGas) {
+            // Añadir margen de seguridad sobre el maxFee estimado para evitar atascos en mempool
+            const bufferedMaxFee = feeData.maxFeePerGas.mul(130).div(100);
+            options.maxPriorityFeePerGas = maxPriorityFeePerGas;
+            options.maxFeePerGas = bufferedMaxFee.gt(maxPriorityFeePerGas)
+                ? bufferedMaxFee
+                : maxPriorityFeePerGas.add(ethers.utils.parseUnits("15", "gwei"));
+        }
+    } catch (err) {
+        console.warn("No se pudo consultar getFeeData(), delegando estimación a MetaMask:", err);
+    }
+
+    return options;
+}
+
+async function waitForTxWithTimeout(tx, timeoutMs = TX_CONFIRMATION_TIMEOUT_MS) {
+    let timeoutId = null;
+
+    const timeoutPromise = new Promise((_, reject) => {
+        timeoutId = setTimeout(() => {
+            const timeoutErr = new Error("TX_CONFIRMATION_TIMEOUT");
+            timeoutErr.code = "TX_CONFIRMATION_TIMEOUT";
+            timeoutErr.txHash = tx.hash;
+            reject(timeoutErr);
+        }, timeoutMs);
+    });
+
+    try {
+        const receipt = await Promise.race([tx.wait(1), timeoutPromise]);
+        clearTimeout(timeoutId);
+        return receipt;
+    } catch (err) {
+        clearTimeout(timeoutId);
+
+        // Si el usuario aceleró la transacción en MetaMask y se minó el reemplazo
+        if (err.code === "TRANSACTION_REPLACED" && !err.cancelled && err.receipt) {
+            return err.receipt;
+        }
+        throw err;
+    }
+}
+
+function handleBlockchainError(err, defaultMessage) {
+    console.error(defaultMessage, err);
+
+    if (err.code === "TX_CONFIRMATION_TIMEOUT") {
+        showToast(
+            `La red Amoy está lenta. Tx enviada (${err.txHash.slice(0, 10)}...), puedes seguir operando y refrescar en unos segundos.`,
+            "warning"
+        );
+        return;
+    }
+
+    if (err.code === 4001 || err.code === "ACTION_REJECTED") {
+        showToast("Transacción cancelada por el usuario en MetaMask.", "warning");
+        return;
+    }
+
+    if (err.code === "TRANSACTION_REPLACED" && err.cancelled) {
+        showToast("La transacción fue cancelada desde MetaMask.", "warning");
+        return;
+    }
+
+    const reason = err?.reason || err?.data?.message || err?.message || defaultMessage;
+    showToast(`Error en blockchain: ${reason}`, "error");
 }
 
 // ============================================================================
@@ -491,51 +572,69 @@ async function publicarOferta(event) {
         return;
     }
 
+    const submitBtn = formOrder?.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+
     try {
         await ensureAmoyNetwork();
         showToast("Confirma la creación de la oferta en tu wallet...", "info");
-        const tx = await contract.crearOferta(amountUSDT, rateBs, {
-            ...AMOY_GAS_OVERRIDES,
-            value: ethers.utils.parseEther("0.001")
-        });
+
+        const txOptions = await buildAmoyTxOptions(ethers.utils.parseEther("0.001"));
+        const tx = await contract.crearOferta(amountUSDT, rateBs, txOptions);
+
         showToast("Transacción enviada. Esperando confirmación en Amoy...", "info");
-        await tx.wait();
+        await waitForTxWithTimeout(tx);
+
         showToast("Oferta publicada correctamente.", "success");
         if (modalOrder) modalOrder.classList.add("hidden");
+        if (formOrder) formOrder.reset();
         await cargarOfertasBlockchain();
     } catch (err) {
-        console.error("Error al publicar oferta:", err);
-        showToast("Error en blockchain: verifica saldo POL de prueba o parámetros de crearOferta.", "error");
+        if (err.code === "TX_CONFIRMATION_TIMEOUT" && modalOrder) {
+            modalOrder.classList.add("hidden");
+        }
+        handleBlockchainError(err, "No se pudo publicar la oferta en Amoy.");
+    } finally {
+        if (submitBtn) submitBtn.disabled = false;
     }
 }
 
 async function marcarComoPagado() {
     if (!currentOrderContext?.offerId) return;
+    setOrderButtonsLocked(true, false);
+
     try {
         await ensureAmoyNetwork();
-        const tx = await contract.tomarOferta(currentOrderContext.offerId, {
-            ...AMOY_GAS_OVERRIDES,
-            value: ethers.utils.parseEther("0.001")
-        });
+        const txOptions = await buildAmoyTxOptions(ethers.utils.parseEther("0.001"));
+        const tx = await contract.tomarOferta(currentOrderContext.offerId, txOptions);
+
         showToast("Enviando acción a tomarOferta en Amoy...", "info");
-        await tx.wait();
+        await waitForTxWithTimeout(tx);
+
         const statusText = document.getElementById("order-status-text");
         if (statusText) statusText.textContent = "Oferta tomada en blockchain. Coordina el pago y liberación.";
         showToast("Acción confirmada en Amoy.", "success");
         await cargarOfertasBlockchain();
     } catch (err) {
-        console.error("Error en tomarOferta:", err);
-        showToast("No se pudo ejecutar tomarOferta en esta orden o red.", "error");
+        handleBlockchainError(err, "No se pudo ejecutar tomarOferta en esta orden o red.");
+    } finally {
+        if (!currentOrderContext?.completada && !currentOrderContext?.enDisputa) {
+            setOrderButtonsLocked(false, false);
+        }
     }
 }
 
 async function liberarFondos() {
     if (!currentOrderContext?.offerId) return;
+    setOrderButtonsLocked(true, false);
+
     try {
         await ensureAmoyNetwork();
-        const tx = await contract.liberarFondos(currentOrderContext.offerId, AMOY_GAS_OVERRIDES);
+        const txOptions = await buildAmoyTxOptions();
+        const tx = await contract.liberarFondos(currentOrderContext.offerId, txOptions);
+
         showToast("Liberando fondos en Amoy...", "info");
-        await tx.wait();
+        await waitForTxWithTimeout(tx);
 
         stopOrderTimer();
         setTimerDisplayText("--:--");
@@ -555,18 +654,24 @@ async function liberarFondos() {
         showToast("Fondos liberados con éxito.", "success");
         await cargarOfertasBlockchain();
     } catch (err) {
-        console.error("Error en liberarFondos:", err);
-        showToast("Error al liberar fondos en blockchain.", "error");
+        if (!currentOrderContext?.completada && !currentOrderContext?.enDisputa) {
+            setOrderButtonsLocked(false, false);
+        }
+        handleBlockchainError(err, "Error al liberar fondos en blockchain.");
     }
 }
 
 async function abrirDisputaOrden() {
     if (!currentOrderContext?.offerId) return;
+    setOrderButtonsLocked(true, false);
+
     try {
         await ensureAmoyNetwork();
-        const tx = await contract.abrirDisputa(currentOrderContext.offerId, AMOY_GAS_OVERRIDES);
+        const txOptions = await buildAmoyTxOptions();
+        const tx = await contract.abrirDisputa(currentOrderContext.offerId, txOptions);
+
         showToast("Abriendo disputa en el contrato...", "warning");
-        await tx.wait();
+        await waitForTxWithTimeout(tx);
 
         stopOrderTimer();
         setTimerDisplayText("--:--");
@@ -586,8 +691,10 @@ async function abrirDisputaOrden() {
         showToast("Disputa abierta y orden congelada.", "warning");
         await cargarOfertasBlockchain();
     } catch (err) {
-        console.error("Error en abrirDisputa:", err);
-        showToast("Error al abrir disputa en blockchain.", "error");
+        if (!currentOrderContext?.completada && !currentOrderContext?.enDisputa) {
+            setOrderButtonsLocked(false, false);
+        }
+        handleBlockchainError(err, "Error al abrir disputa en blockchain.");
     }
 }
 
